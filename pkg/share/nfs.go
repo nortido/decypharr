@@ -5,28 +5,32 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/pkg/manager"
+	"github.com/sirrobot01/facetfs"
 	"github.com/sirrobot01/facetfs/nfs4"
 )
 
 // NFSServer serves the library catalog over NFSv4.0.
 type NFSServer struct {
 	manager *manager.Manager
-	export  *Export
+	fsys    facetfs.FileSystem
 	config  config.NFS
 }
 
 func NewNFS(mgr *manager.Manager, export *Export, cfg config.NFS) *NFSServer {
-	return &NFSServer{manager: mgr, export: export, config: cfg}
+	return &NFSServer{manager: mgr, fsys: nfsFilesystem{export.FileSystem()}, config: cfg}
 }
 
 func (s *NFSServer) Start(ctx context.Context) error {
@@ -53,7 +57,7 @@ func (s *NFSServer) Start(ctx context.Context) error {
 		// The export is shared with SMB and fronted by the on-disk cache, so
 		// a client seek or a scanner re-reading a header costs a disk hit
 		// rather than a fresh debrid session.
-		FileSystem:        s.export.FileSystem(),
+		FileSystem:        s.fsys,
 		HandleKey:         key,
 		ResolveLongHandle: newResolver(s.manager).resolve,
 		// ReadDelegations stays off: repair sweeps rewrite file content
@@ -180,4 +184,56 @@ func allows(prefixes []netip.Prefix, remote net.Addr) bool {
 		}
 	}
 	return false
+}
+
+type nfsFilesystem struct{ facetfs.FileSystem }
+
+type nfsFile struct{ facetfs.File }
+
+type nfsInfo struct{ fs.FileInfo }
+
+func (i nfsInfo) Mode() fs.FileMode {
+	// Radarr tries to chmod a read-only symlink target before moving the link.
+	// Only NFS metadata changes. The shared backend still rejects writes.
+	return i.FileInfo.Mode() | 0o222
+}
+
+func nfsMetadata(info fs.FileInfo) fs.FileInfo {
+	if info == nil || !info.Mode().IsRegular() {
+		return info
+	}
+	return nfsInfo{info}
+}
+
+func (f nfsFilesystem) Stat(ctx context.Context, name string) (fs.FileInfo, error) {
+	info, err := f.FileSystem.Stat(ctx, name)
+	return nfsMetadata(info), err
+}
+
+func (f nfsFilesystem) OpenFile(ctx context.Context, name string, flag int, perm fs.FileMode) (facetfs.File, error) {
+	file, err := f.FileSystem.OpenFile(ctx, name, flag, perm)
+	if err != nil {
+		return nil, err
+	}
+	if reader, ok := file.(io.ReaderAt); ok {
+		return struct {
+			nfsFile
+			io.ReaderAt
+		}{nfsFile{file}, reader}, nil
+	}
+	return nfsFile{file}, nil
+}
+
+func (f nfsFile) Stat() (fs.FileInfo, error) {
+	info, err := f.File.Stat()
+	return nfsMetadata(info), err
+}
+
+func (f nfsFile) Readdir(count int) ([]fs.FileInfo, error) {
+	entries, err := f.File.Readdir(count)
+	entries = slices.Clone(entries)
+	for i, info := range entries {
+		entries[i] = nfsMetadata(info)
+	}
+	return entries, err
 }
