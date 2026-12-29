@@ -186,6 +186,14 @@ func (d *Downloader) processSymlink(ctx context.Context, entry *storage.Entry, m
 	torrentSymlinkPath := entry.DownloadPath()
 	d.logger.Info().Str("mount_path", mountPath).Msgf("Creating symlinks for %d files in %s", len(files), torrentSymlinkPath)
 
+	if d.manager.config.Mount.Type == config.MountTypeNone && d.manager.config.NFS.Enabled {
+		if err := d.createNFSSymlinks(ctx, entry, files, mountPath); err != nil {
+			return err
+		}
+		d.completeEntry(entry)
+		return nil
+	}
+
 	// Create symlink directory
 	err := os.MkdirAll(torrentSymlinkPath, os.ModePerm)
 	if err != nil {
@@ -224,6 +232,70 @@ func (d *Downloader) processSymlink(ctx context.Context, entry *storage.Entry, m
 	d.completeEntry(entry)
 
 	return nil
+}
+
+func (d *Downloader) createNFSSymlinks(ctx context.Context, entry *storage.Entry, files []*storage.File, mountPath string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !filepath.IsAbs(mountPath) || filepath.Dir(mountPath) != filepath.Join(d.manager.config.Mount.MountPath, EntryAllFolder) {
+		return fmt.Errorf("invalid NFS export path %q", mountPath)
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("no active files for %q", entry.Name)
+	}
+
+	// Season entries share the parent torrent's exported folder.
+	folder, err := d.manager.storage.GetEntryItem(filepath.Base(mountPath))
+	if err != nil {
+		return fmt.Errorf("look up NFS folder %q: %w", mountPath, err)
+	}
+	for _, file := range files {
+		if !filepath.IsLocal(file.Name) || filepath.Clean(file.Name) != file.Name || file.Name == "." {
+			return fmt.Errorf("invalid NFS filename %q", file.Name)
+		}
+		for parent := filepath.Dir(file.Name); parent != "."; parent = filepath.Dir(parent) {
+			if _, exists := folder.Files[parent]; exists {
+				return fmt.Errorf("NFS file %q blocks path %q", parent, file.Name)
+			}
+		}
+		exported, err := folder.GetFile(file.Name)
+		if err != nil || exported.Name != file.Name || exported.Size != file.Size || !strings.EqualFold(exported.InfoHash, file.InfoHash) {
+			return fmt.Errorf("NFS catalog mismatch for %q in %q", file.Name, mountPath)
+		}
+	}
+
+	dir, err := filepath.Rel(entry.SavePath, entry.DownloadPath())
+	if err != nil || !filepath.IsLocal(dir) || dir == "." {
+		return fmt.Errorf("invalid download directory %q", entry.DownloadPath())
+	}
+	if err := os.MkdirAll(entry.SavePath, os.ModePerm); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(entry.SavePath)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, file := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		linkPath := filepath.Join(dir, file.Name)
+		if err := root.MkdirAll(filepath.Dir(linkPath), os.ModePerm); err != nil {
+			return err
+		}
+		target := filepath.Join(mountPath, file.Name)
+		if err := root.Symlink(target, linkPath); err != nil {
+			if !os.IsExist(err) {
+				return err
+			}
+			if got, err := root.Readlink(linkPath); err != nil || got != target {
+				return fmt.Errorf("existing path %q does not link to %q", linkPath, target)
+			}
+		}
+	}
+	return ctx.Err()
 }
 
 func (d *Downloader) createSymlinksWhenMountFilesAppear(ctx context.Context, entry *storage.Entry, files []*storage.File, mountPath string, symlinkDir string) ([]string, error) {

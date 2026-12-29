@@ -1,6 +1,8 @@
 package qbit
 
 import (
+	"strings"
+
 	"github.com/sirrobot01/decypharr/internal/config"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -408,7 +410,7 @@ func convertToQBitTorrentTorrent(t *storage.Entry) Torrent {
 	amountLeft := max(int64(float64(t.Size)*(1-t.Progress)), 0)
 
 	qbitTorrent := Torrent{
-		Hash:         t.InfoHash,
+		Hash:         strings.ToLower(t.InfoHash),
 		Name:         t.Name,
 		Size:         t.Size,
 		Progress:     t.Progress,
@@ -435,8 +437,11 @@ func convertToQBitTorrentTorrent(t *storage.Entry) Torrent {
 		RatioLimit: 1,
 		Tracker:    "udp://tracker.opentrackr.org:1337",
 	}
-	if t.Status == debridTypes.TorrentStatusQueued {
+	switch t.Status {
+	case debridTypes.TorrentStatusQueued:
 		qbitTorrent.State = storage.TorrentState("queuedDL")
+	case debridTypes.TorrentStatusError:
+		qbitTorrent.State = storage.EntryStateError
 	}
 
 	return qbitTorrent

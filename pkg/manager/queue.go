@@ -50,6 +50,9 @@ type ImportRequest struct {
 
 	Type  ImportType `json:"type"`
 	Async bool       `json:"async"`
+
+	// Category from qBittorrent API (Radarr/Sonarr download client category).
+	Category string `json:"category,omitempty"`
 }
 
 func NewTorrentRequest(debrid string, downloadFolder string, magnet *utils.Magnet, arr arr.Arr, action config.DownloadAction, downloadUncached *bool, callBackUrl string, importType ImportType, skipMultiSeason bool) *ImportRequest {
@@ -208,14 +211,20 @@ func (q *Queue) ListFilterFunc(category string, protocol config.Protocol, state 
 	var filterFunc func(*storage.Entry) bool
 	if category != "" || len(hashes) != 0 || state != "" || protocol != config.ProtocolAll {
 		filterFunc = func(t *storage.Entry) bool {
-			if category != "" && t.Category != category {
-				return false
-			}
-			if state != "" && t.State != state {
+			if category != "" && t.Category != category && (protocol != config.ProtocolTorrent || len(hashSet) == 0) {
 				return false
 			}
 			if len(hashSet) > 0 {
 				if _, ok := hashSet[strings.ToLower(t.InfoHash)]; !ok {
+					return false
+				}
+			}
+			if state != "" {
+				if protocol == config.ProtocolTorrent {
+					if !matchesQBitFilter(t, string(state)) {
+						return false
+					}
+				} else if t.State != state {
 					return false
 				}
 			}
@@ -266,6 +275,24 @@ func (q *Queue) ListFilter(category string, protocol config.Protocol, state stor
 		})
 	}
 	return torrents, nil
+}
+
+// matchesQBitFilter maps qBittorrent torrents/info filter values to queue entries.
+func matchesQBitFilter(t *storage.Entry, filter string) bool {
+	switch strings.ToLower(filter) {
+	case "", "all":
+		return true
+	case "downloading":
+		return t.Progress < 1 && t.State != storage.EntryStateError
+	case "completed":
+		return t.Progress >= 1
+	case "errored", "error":
+		return t.State == storage.EntryStateError
+	case "paused", "pauseddl", "pausedup":
+		return t.State == storage.EntryStatePausedDL || t.State == storage.EntryStatePausedUP
+	default:
+		return string(t.State) == filter
+	}
 }
 
 func (q *Queue) UpdateWhere(predicate func(*storage.Entry) bool, updateFunc func(*storage.Entry) bool) error {

@@ -5,9 +5,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/pkg/arr"
+	"github.com/sirrobot01/decypharr/pkg/notifications"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -51,5 +54,131 @@ func TestCreateSymlinksSkipsMatchingDirectoryName(t *testing.T) {
 	}
 	if info.IsDir() {
 		t.Fatal("symlink target is a directory, want file")
+	}
+}
+
+func TestNFSCatalogSymlinks(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	cfg := config.Get()
+	cfg.Mount.Type = config.MountTypeNone
+	cfg.Mount.MountPath = filepath.Join(t.TempDir(), "client-only")
+	cfg.NFS.Enabled = true
+	cfg.FolderNaming = config.WebDavUseOriginalNameNoExt
+	store, err := storage.NewStorage(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	m := &Manager{
+		config: cfg, storage: store, queue: newQueue(store, ""), arr: arr.New(),
+		logger: zerolog.Nop(), Notifications: notifications.New(&cfg.Notifications, zerolog.Nop()),
+	}
+	m.initEntryCache()
+	d := NewDownloadManager(m)
+	const hash = "0123456789012345678901234567890123456789"
+	entry := &storage.Entry{
+		Name: "Show.S01-S02", OriginalFilename: "Provider folder.mkv", InfoHash: hash,
+		Protocol: config.ProtocolTorrent, Action: config.DownloadActionSymlink, SavePath: t.TempDir(),
+		Files: map[string]*storage.File{
+			"Show.S01E01.mkv":    {Name: "Show.S01E01.mkv", InfoHash: hash, Size: 42},
+			"Show.S02E01.mkv":    {Name: "Show.S02E01.mkv", InfoHash: hash, Size: 43},
+			"Extras/Trailer.mkv": {Name: "Extras/Trailer.mkv", InfoHash: hash, Size: 44},
+			"deleted.mkv":        {Name: "deleted.mkv", InfoHash: hash, Deleted: true},
+		},
+	}
+	if err := store.AddOrUpdate(entry); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.queue.Add(entry); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	entry.SkipMultiSeason = true
+	for range 2 {
+		if err := d.download(ctx, entry); err != nil {
+			t.Fatalf("download without server mount: %v", err)
+		}
+	}
+	checkLink := func(dir, file string) {
+		t.Helper()
+		link := filepath.Join(entry.SavePath, dir, file)
+		target, err := os.Readlink(link)
+		want := filepath.Join(cfg.Mount.MountPath, "__all__", "Provider folder", file)
+		if err != nil || target != want {
+			t.Fatalf("%s points to %q, want %q: %v", link, target, want, err)
+		}
+	}
+	checkLink(entry.Name, "Show.S01E01.mkv")
+	checkLink(entry.Name, "Show.S02E01.mkv")
+	checkLink(entry.Name, "Extras/Trailer.mkv")
+	if _, err := os.Lstat(filepath.Join(entry.DownloadPath(), "deleted.mkv")); !os.IsNotExist(err) {
+		t.Fatal("created a link for a deleted file")
+	}
+	if saved, err := m.queue.GetTorrent(hash); err != nil || !saved.IsComplete {
+		t.Fatalf("queue did not complete: %v", err)
+	}
+	entry.SkipMultiSeason = false
+	if err := d.download(ctx, entry); err != nil {
+		t.Fatal(err)
+	}
+	checkLink("Show.S01", "Show.S01E01.mkv")
+	checkLink("Show.S02", "Show.S02E01.mkv")
+
+	mount := m.GetTorrentMountPath(entry)
+	entry.SkipMultiSeason = true
+	stopped, stop := context.WithCancel(ctx)
+	stop()
+	if err := d.processSymlink(stopped, entry, mount); err != context.Canceled {
+		t.Fatalf("cancelled import returned %v", err)
+	}
+	cfg.Mount.Type = config.MountTypeDFS
+	wait, end := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer end()
+	if err := d.processSymlink(wait, entry, mount); err != context.DeadlineExceeded {
+		t.Fatalf("DFS must still wait for the local mount, got %v", err)
+	}
+	cfg.Mount.Type = config.MountTypeNone
+	entry.SavePath = t.TempDir()
+	path := filepath.Join(entry.DownloadPath(), "Show.S01E01.mkv")
+	if err := os.MkdirAll(entry.DownloadPath(), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/another/release", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.processSymlink(ctx, entry, mount); err == nil {
+		t.Fatal("accepted a conflicting existing link")
+	}
+	if target, err := os.Readlink(path); err != nil || target != "/another/release" {
+		t.Fatal("changed the existing link")
+	}
+	other := &storage.Entry{
+		Name: "Other", OriginalFilename: entry.OriginalFilename, InfoHash: "other",
+		Files: map[string]*storage.File{"Extras": {Name: "Extras", InfoHash: "other", Size: 80}},
+	}
+	if err := store.AddOrUpdate(other); err != nil {
+		t.Fatal(err)
+	}
+	entry.SavePath = t.TempDir()
+	if err := d.processSymlink(ctx, entry, mount); err == nil || ctx.Err() != nil {
+		t.Fatalf("accepted Extras/Trailer.mkv below a regular file in the shared catalog: %v", err)
+	}
+	for _, name := range []string{"missing.mkv", "deleted.mkv", "../outside.mkv", "Show.S01E01.mkv"} {
+		entry.SavePath = t.TempDir()
+		entry.Files = map[string]*storage.File{name: {Name: name, InfoHash: hash, Size: 42}}
+		if name == "Show.S01E01.mkv" {
+			entry.Files[name].InfoHash = "other"
+		}
+		if name == "../outside.mkv" {
+			if err := store.UpdateEntryItem(entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := d.processSymlink(ctx, entry, mount); err == nil || ctx.Err() != nil {
+			t.Fatalf("expected immediate catalog rejection for %q, got %v", name, err)
+		}
 	}
 }

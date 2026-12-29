@@ -11,6 +11,7 @@ class DownloadManager {
             arr: document.getElementById('arr'),
             downloadAction: document.getElementById('downloadAction'),
             downloadUncached: document.getElementById('downloadUncached'),
+            skipMultiSeason: document.getElementById('skipMultiSeason'),
             rmTrackerUrls: document.getElementById('rmTrackerUrls'),
             downloadFolder: document.getElementById('downloadFolder'),
             debrid: document.getElementById('debrid'),
@@ -142,6 +143,7 @@ class DownloadManager {
         formData.append('downloadFolder', this.refs.downloadFolder.value);
         formData.append('action', this.refs.downloadAction.value);
         formData.append('downloadUncached', this.refs.downloadUncached.checked);
+        formData.append('skipMultiSeason', this.refs.skipMultiSeason.checked);
         formData.append('rmTrackerUrls', this.refs.rmTrackerUrls.checked);
 
         if (this.refs.debrid) {

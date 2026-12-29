@@ -55,17 +55,23 @@ func (g *torrentSubmissionGate) Do(ctx context.Context, key string, submit func(
 		return nil
 	}
 
-	result := g.group.DoChan(key, func() (any, error) {
+	return g.coalesce(ctx, key, func() error {
 		if g.touchRecent(key, g.now()) {
-			return nil, nil
+			return nil
 		}
 		if err := submit(); err != nil {
-			return nil, err
+			return err
 		}
 		g.mark(key, g.now())
-		return nil, nil
+		return nil
 	})
+}
 
+func (g *torrentSubmissionGate) coalesce(ctx context.Context, key string, submit func() error) error {
+	if key == "" {
+		return submit()
+	}
+	result := g.group.DoChan(key, func() (any, error) { return nil, submit() })
 	select {
 	case call := <-result:
 		return call.Err

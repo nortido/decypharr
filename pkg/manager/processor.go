@@ -1,6 +1,7 @@
 package manager
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -17,7 +18,7 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/usenet"
 )
 
-// AddNewTorrent submits a torrent to debrid before entering the active-download queue.
+// AddNewTorrent queues qBittorrent imports before debrid submission so errors stay visible.
 func (m *Manager) AddNewTorrent(ctx context.Context, importReq *ImportRequest) error {
 	if importReq == nil || importReq.Magnet == nil {
 		return fmt.Errorf("magnet is required")
@@ -26,12 +27,20 @@ func (m *Manager) AddNewTorrent(ctx context.Context, importReq *ImportRequest) e
 		return fmt.Errorf("arr is required")
 	}
 
-	return m.torrentSubmissions.Do(ctx, torrentSubmissionKey(importReq), func() error {
+	submit := m.torrentSubmissions.Do
+	if importReq.Type == ImportTypeQBit {
+		// Queueing can succeed before the provider fails; allow a re-add after deletion.
+		submit = m.torrentSubmissions.coalesce
+	}
+	return submit(ctx, torrentSubmissionKey(importReq), func() error {
 		// qBittorrent treats adding an existing hash as an idempotent success.
 		// Check again inside the singleflight call so concurrent requests cannot
 		// both pass the lookup and submit the same hash to a provider.
 		if _, err := m.queue.GetTorrent(importReq.Magnet.InfoHash); err == nil {
 			return nil
+		}
+		if importReq.Type == ImportTypeQBit {
+			return m.queueTorrentRetry(importReq)
 		}
 		return m.addNewTorrent(ctx, importReq)
 	})
@@ -124,16 +133,17 @@ func (m *Manager) queueTorrentRetry(importReq *ImportRequest) error {
 
 func newTorrentQueueEntry(importReq *ImportRequest, status debridTypes.TorrentStatus) *storage.Entry {
 	now := time.Now()
+	category := cmp.Or(importReq.Category, importReq.Arr.Name)
 	torrent := &storage.Entry{
-		InfoHash:         importReq.Magnet.InfoHash,
+		InfoHash:         strings.ToLower(importReq.Magnet.InfoHash),
 		Name:             importReq.Magnet.Name,
 		OriginalFilename: importReq.Magnet.Name,
 		Protocol:         config.ProtocolTorrent,
 		Size:             importReq.Magnet.Size,
 		Bytes:            importReq.Magnet.Size,
 		Magnet:           importReq.Magnet.Link,
-		Category:         importReq.Arr.Name,
-		SavePath:         filepath.Join(importReq.DownloadFolder, importReq.Arr.Name),
+		Category:         category,
+		SavePath:         filepath.Join(importReq.DownloadFolder, category),
 		Status:           status,
 		State:            storage.EntryStateDownloading,
 		Progress:         0,
