@@ -168,7 +168,10 @@ func ErrorCodeToLinkError(code string) *Error {
 	case "503", "read_pxy_timeout":
 		return NewRetryableError(Err503, code)
 	default:
-		return NewPermanentError(fmt.Errorf("unknown error code: %s", code), code)
+		if status, err := strconv.Atoi(code); err == nil && status >= 500 && status <= 599 {
+			return NewRetryableError(fmt.Errorf("HTTP %d", status), code)
+		}
+		return NewRefetchableError(fmt.Errorf("unknown error code: %s", code), code)
 	}
 }
 

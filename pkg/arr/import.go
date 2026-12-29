@@ -3,9 +3,11 @@ package arr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -67,6 +69,19 @@ type ManualImportFile struct {
 	} `json:"rejections"`
 }
 
+var ErrNothingToImport = errors.New("nothing left to import")
+
+var ErrIncompleteCandidate = errors.New("incomplete import candidate")
+
+func rejectedPermanently(candidate ImportResponseSchema) bool {
+	for _, rejection := range candidate.Rejections {
+		if strings.EqualFold(rejection.Type, "permanent") {
+			return true
+		}
+	}
+	return false
+}
+
 // ManualImport asks the Arr to import a finished download it did not pick up.
 func (s *Service) ManualImport(ctx context.Context, name, downloadID string) error {
 	instance, err := s.instance(name)
@@ -89,11 +104,14 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 
 	files := make([]ManualImportFile, 0, len(candidates))
 	for _, candidate := range candidates {
+		if rejectedPermanently(candidate) {
+			continue
+		}
 		if instance.Type == Radarr && candidate.Movie.Id <= 0 {
-			return fmt.Errorf("manual import: no movie matched for %q", candidate.Path)
+			return fmt.Errorf("manual import: no movie matched for %q: %w", candidate.Path, ErrIncompleteCandidate)
 		}
 		if len(candidate.Quality) == 0 || string(candidate.Quality) == "null" {
-			return fmt.Errorf("manual import: no quality returned for %q", candidate.Path)
+			return fmt.Errorf("manual import: no quality returned for %q: %w", candidate.Path, ErrIncompleteCandidate)
 		}
 		episodeIDs := make([]int, 0, len(candidate.Episodes))
 		for _, episode := range candidate.Episodes {
@@ -116,6 +134,10 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 			ReleaseType:       candidate.ReleaseType,
 			Rejections:        candidate.Rejections,
 		})
+	}
+
+	if len(files) == 0 {
+		return fmt.Errorf("manual import: download %q: %w", downloadID, ErrNothingToImport)
 	}
 
 	_, err = s.command(ctx, instance, struct {

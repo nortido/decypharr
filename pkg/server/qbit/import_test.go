@@ -63,3 +63,30 @@ func TestQBitMissingTorrentFileKeepsTypedInputError(t *testing.T) {
 		t.Fatalf("input error = %v", err)
 	}
 }
+
+func TestSetCategoryOnlyUpdatesSelectedHashes(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	m := manager.New()
+	t.Cleanup(func() { _ = m.Stop() })
+	q := &QBit{manager: m, logger: zerolog.Nop()}
+	for _, hash := range []string{"aaa", "bbb", "ccc"} {
+		if err := m.Queue().Add(&storage.Entry{InfoHash: hash, Category: "tv"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v2/torrents/setCategory", strings.NewReader("hashes=AAA%7Cbbb&category=movies"))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	w := httptest.NewRecorder()
+	q.categoryContext(hashesContext(http.HandlerFunc(q.handleSetCategory))).ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("setCategory returned %d: %s", w.Code, w.Body)
+	}
+	for hash, want := range map[string]string{"aaa": "movies", "bbb": "movies", "ccc": "tv"} {
+		item, err := m.Queue().GetTorrent(hash)
+		if err != nil || item.Category != want {
+			t.Fatalf("expected %s in %s, got %+v, error %v", hash, want, item, err)
+		}
+	}
+}

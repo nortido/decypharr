@@ -12,6 +12,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	// Embed the tz database so LoadLocation("CET") works on images without
+	// /usr/share/zoneinfo/CET.
+	_ "time/tzdata"
 
 	"github.com/go-co-op/gocron/v2"
 	"github.com/puzpuzpuz/xsync/v4"
