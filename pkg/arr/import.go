@@ -91,7 +91,7 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 
 	var candidates []ImportResponseSchema
 	query := url.Values{"downloadId": {downloadID}}
-	resp, err := s.get(ctx, instance, "api/v3/manualimport?"+query.Encode(), &candidates)
+	resp, err := s.do(ctx, s.slowReads, instance, http.MethodGet, "api/v3/manualimport?"+query.Encode(), nil, decodeResponseInto(&candidates))
 	if err != nil {
 		return fmt.Errorf("manual import lookup: %w", err)
 	}
@@ -105,6 +105,11 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 	files := make([]ManualImportFile, 0, len(candidates))
 	for _, candidate := range candidates {
 		if rejectedPermanently(candidate) {
+			continue
+		}
+		if instance.Type == Sonarr && (candidate.Series.Id <= 0 || len(candidate.Episodes) == 0) {
+			s.logger.Warn().Str("arr", name).Str("download_id", downloadID).Str("path", candidate.Path).
+				Str("reason", candidateRejections(candidate)).Msg("Manual import: skipping a file the arr did not match to an episode")
 			continue
 		}
 		if instance.Type == Radarr && candidate.Movie.Id <= 0 {
@@ -140,7 +145,7 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 		return fmt.Errorf("manual import: download %q: %w", downloadID, ErrNothingToImport)
 	}
 
-	_, err = s.command(ctx, instance, struct {
+	_, err = s.submitCommand(ctx, s.manualImportMutation, instance, struct {
 		Name       string             `json:"name"`
 		Files      []ManualImportFile `json:"files"`
 		ImportMode string             `json:"importMode"`
@@ -149,4 +154,15 @@ func (s *Service) ManualImport(ctx context.Context, name, downloadID string) err
 		return fmt.Errorf("manual import: %w", err)
 	}
 	return nil
+}
+
+func candidateRejections(candidate ImportResponseSchema) string {
+	reasons := make([]string, 0, len(candidate.Rejections))
+	for _, rejection := range candidate.Rejections {
+		reasons = append(reasons, rejection.Reason)
+	}
+	if len(reasons) == 0 {
+		return "no episode matched"
+	}
+	return strings.Join(reasons, "; ")
 }

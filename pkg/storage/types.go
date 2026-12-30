@@ -5,6 +5,7 @@ import (
 	"math"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -526,7 +527,23 @@ func (e *Entry) IsValid() bool {
 
 // DownloadPath returns the expected download/symlink path for this entry
 func (e *Entry) DownloadPath() string {
+	if nested := e.SeasonDownloadPath(); nested != "" {
+		return filepath.Join(e.SavePath, nested)
+	}
 	return filepath.Join(e.SavePath, utils.RemoveExtension(e.Name))
+}
+
+func (e *Entry) SeasonDownloadPath() string {
+	if !e.IsTorrent() || e.SavePath == "" || e.ContentPath == "" || e.ContentPath != filepath.Clean(e.ContentPath) {
+		return ""
+	}
+	name := utils.RemoveExtension(e.Name)
+	relative, err := filepath.Rel(e.SavePath, e.ContentPath)
+	parent, season, nested := strings.Cut(relative, string(filepath.Separator))
+	if err != nil || !nested || season != name || name != filepath.Base(name) || !filepath.IsLocal(relative) || !utils.IsUsableName(parent) || !utils.IsUsableName(season) {
+		return ""
+	}
+	return relative
 }
 
 // SwitcherJob tracks the progress of a migration operation

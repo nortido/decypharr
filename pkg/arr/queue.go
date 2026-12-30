@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -119,6 +120,7 @@ func (s *Service) CleanupQueue(ctx context.Context, name string) error {
 		return err
 	}
 
+	previouslySubmitted := s.trackImports(name, items)
 	rules := config.Get().QueueCleanup.Rules
 	var blocklist, blocklistResearch []int
 	var manualImports []string
@@ -148,12 +150,19 @@ func (s *Service) CleanupQueue(ctx context.Context, name string) error {
 	}
 	s.pruneImportBackoff(name, manualImports)
 	for _, downloadID := range manualImports {
-		if s.importBackedOff(name, downloadID) {
+		if _, submitted := previouslySubmitted[downloadID]; submitted || s.importBackedOff(name, downloadID) {
 			continue
 		}
 		err := s.ManualImport(ctx, name, downloadID)
 		switch {
 		case err == nil:
+			s.markImportSubmitted(name, downloadID)
+			s.logger.Info().Str("arr", name).Str("download_id", downloadID).
+				Msg("Queue cleanup: sent manual import, skipping retries while queued")
+		case errors.Is(err, ErrMutationOutcomeUnknown):
+			s.markImportSubmitted(name, downloadID)
+			s.logger.Warn().Err(err).Str("arr", name).Str("download_id", downloadID).
+				Msg("Queue cleanup: manual import outcome unknown, skipping retries while queued")
 		case errors.Is(err, ErrNothingToImport), errors.Is(err, ErrIncompleteCandidate):
 			// Retrying every pass changes nothing and costs the Arr a full
 			// manual import scan of the download each time.
@@ -265,4 +274,39 @@ func (s *Service) removeQueueItems(ctx context.Context, name string, ids []int, 
 		return fmt.Errorf("remove queue items: %w", err)
 	}
 	return nil
+}
+
+func (s *Service) trackImports(name string, items []QueueSchema) map[string]struct{} {
+	s.importMu.Lock()
+	defer s.importMu.Unlock()
+	imported := s.submittedImports[name]
+	if len(imported) == 0 {
+		return nil
+	}
+	queued := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		queued[item.DownloadId] = struct{}{}
+	}
+	for downloadID := range imported {
+		if _, ok := queued[downloadID]; !ok {
+			delete(imported, downloadID)
+		}
+	}
+	if len(imported) == 0 {
+		delete(s.submittedImports, name)
+		return nil
+	}
+	return maps.Clone(imported)
+}
+
+func (s *Service) markImportSubmitted(name, downloadID string) {
+	s.importMu.Lock()
+	defer s.importMu.Unlock()
+	if s.submittedImports == nil {
+		s.submittedImports = make(map[string]map[string]struct{})
+	}
+	if s.submittedImports[name] == nil {
+		s.submittedImports[name] = make(map[string]struct{})
+	}
+	s.submittedImports[name][downloadID] = struct{}{}
 }

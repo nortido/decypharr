@@ -4,12 +4,14 @@ import (
 	"crypto/md5"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/sirrobot01/decypharr/internal/utils"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
@@ -65,8 +67,17 @@ type SeasonInfo struct {
 
 // convertToMultiSeason converts a normal torrent to a multi-season torrents
 func convertToMultiSeason(torrent *storage.Entry, seasons []SeasonInfo) []*storage.Entry {
+	parentName := utils.RemoveExtension(torrent.Name)
+	if torrent.SavePath == "" || !validSeasonDirectory(parentName) {
+		return nil
+	}
 	seasonResults := make([]*storage.Entry, 0, len(seasons))
 	for _, seasonInfo := range seasons {
+		seasonName := utils.RemoveExtension(seasonInfo.Name)
+		if !validSeasonDirectory(seasonName) {
+			return nil
+		}
+
 		// Filter files to only include this season's files
 		seasonFiles := make(map[string]*storage.File)
 		size := int64(0)
@@ -93,6 +104,7 @@ func convertToMultiSeason(torrent *storage.Entry, seasons []SeasonInfo) []*stora
 			Magnet:           torrent.Magnet,
 			Category:         torrent.Category,
 			SavePath:         torrent.SavePath,
+			ContentPath:      filepath.Join(torrent.SavePath, parentName, seasonName),
 			Status:           debridTypes.TorrentStatusDownloading,
 			ActiveProvider:   torrent.ActiveProvider,
 			Action:           torrent.Action,
@@ -108,6 +120,10 @@ func convertToMultiSeason(torrent *storage.Entry, seasons []SeasonInfo) []*stora
 		seasonResults = append(seasonResults, seasonTorrent)
 	}
 	return seasonResults
+}
+
+func validSeasonDirectory(name string) bool {
+	return filepath.IsLocal(name) && name == filepath.Base(name) && utils.IsUsableName(name)
 }
 
 func replaceMultiSeasonPattern(name string, targetSeason int) string {

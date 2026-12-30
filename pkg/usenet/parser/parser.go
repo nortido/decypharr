@@ -181,6 +181,10 @@ func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) 
 		Title:    raw.Metadata["title"],
 		Password: raw.Metadata["password"],
 	}
+	if !utils.IsUsableName(nzb.Name) {
+		p.logger.Warn().Str("nzb_id", nzb.ID).Str("filename", filename).Msg("Using NZB ID because the name is unusable")
+		nzb.Name = nzb.ID
+	}
 	// Group files by base Name and type
 	fileGroups := p.groupFiles(ctx, raw.Files)
 

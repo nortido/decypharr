@@ -84,6 +84,9 @@ func (d *Downloader) download(ctx context.Context, torrent *storage.Entry) error
 	torrentMountPath := d.manager.GetTorrentMountPath(torrent)
 	if isMultiSeason {
 		seasonResults := convertToMultiSeason(torrent, seasons)
+		if len(seasonResults) == 0 {
+			return fmt.Errorf("invalid multi-season download path for %q", torrent.Name)
+		}
 		for _, result := range seasonResults {
 			if saved, err := d.manager.queue.GetTorrent(result.InfoHash); err == nil && saved.IsComplete {
 				continue
@@ -194,10 +197,10 @@ func (d *Downloader) processSymlink(ctx context.Context, entry *storage.Entry, m
 		return nil
 	}
 
-	// Create symlink directory
-	err := os.MkdirAll(torrentSymlinkPath, os.ModePerm)
-	if err != nil {
-		return fmt.Errorf("failed to create directory: %s: %v", torrentSymlinkPath, err)
+	if entry.SeasonDownloadPath() == "" {
+		if err := os.MkdirAll(torrentSymlinkPath, os.ModePerm); err != nil {
+			return fmt.Errorf("failed to create directory: %s: %w", torrentSymlinkPath, err)
+		}
 	}
 
 	filePaths, err := d.createSymlinksWhenMountFilesAppear(ctx, entry, files, mountPath, torrentSymlinkPath)
@@ -277,6 +280,14 @@ func (d *Downloader) createNFSSymlinks(ctx context.Context, entry *storage.Entry
 		return err
 	}
 	defer root.Close()
+	if nested := entry.SeasonDownloadPath(); nested != "" {
+		season, err := makeSeasonDirectory(root, nested)
+		if err != nil {
+			return err
+		}
+		defer season.Close()
+		root, dir = season, "."
+	}
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -298,7 +309,44 @@ func (d *Downloader) createNFSSymlinks(ctx context.Context, entry *storage.Entry
 	return ctx.Err()
 }
 
+func makeSeasonDirectory(category *os.Root, nested string) (*os.Root, error) {
+	parentName, seasonName, _ := strings.Cut(nested, string(filepath.Separator))
+	if err := category.Mkdir(parentName, os.ModePerm); err != nil && !os.IsExist(err) {
+		return nil, err
+	}
+	parent, err := openDownloadSubdirectory(category, parentName)
+	if err != nil {
+		return nil, err
+	}
+	defer parent.Close()
+	if err := parent.Mkdir(seasonName, os.ModePerm); err != nil && !os.IsExist(err) {
+		return nil, err
+	}
+	return openDownloadSubdirectory(parent, seasonName)
+}
+
+func openSeasonDirectory(categoryPath, nested string) (*os.Root, error) {
+	if err := os.MkdirAll(categoryPath, os.ModePerm); err != nil {
+		return nil, err
+	}
+	category, err := os.OpenRoot(categoryPath)
+	if err != nil {
+		return nil, err
+	}
+	defer category.Close()
+	return makeSeasonDirectory(category, nested)
+}
+
 func (d *Downloader) createSymlinksWhenMountFilesAppear(ctx context.Context, entry *storage.Entry, files []*storage.File, mountPath string, symlinkDir string) ([]string, error) {
+	var seasonRoot *os.Root
+	if nested := entry.SeasonDownloadPath(); nested != "" {
+		var err error
+		seasonRoot, err = openSeasonDirectory(entry.SavePath, nested)
+		if err != nil {
+			return nil, err
+		}
+		defer seasonRoot.Close()
+	}
 	remainingFiles := make(map[string]*storage.File, len(files))
 	for _, file := range files {
 		remainingFiles[file.Name] = file
@@ -334,7 +382,13 @@ func (d *Downloader) createSymlinksWhenMountFilesAppear(ctx context.Context, ent
 
 			if file, exists := remainingFiles[entryName]; exists {
 				fileSymlinkPath := filepath.Join(symlinkDir, file.Name)
-				if err := os.Symlink(fullPath, fileSymlinkPath); err != nil && !os.IsExist(err) {
+				var err error
+				if seasonRoot != nil {
+					err = seasonRoot.Symlink(fullPath, file.Name)
+				} else {
+					err = os.Symlink(fullPath, fileSymlinkPath)
+				}
+				if err != nil && !os.IsExist(err) {
 					return fmt.Errorf("failed to create symlink %s -> %s: %w", fileSymlinkPath, fullPath, err)
 				}
 				filePaths = append(filePaths, fileSymlinkPath)
@@ -552,7 +606,13 @@ func (d *Downloader) processTorrentDownload(ctx context.Context, entry *storage.
 		totalSize += file.Size
 	}
 	downloadedFolder := entry.DownloadPath()
-	if err := os.MkdirAll(downloadedFolder, os.ModePerm); err != nil {
+	if nested := entry.SeasonDownloadPath(); nested != "" {
+		season, err := openSeasonDirectory(entry.SavePath, nested)
+		if err != nil {
+			return fmt.Errorf("failed to create season directory %q: %w", downloadedFolder, err)
+		}
+		season.Close()
+	} else if err := os.MkdirAll(downloadedFolder, os.ModePerm); err != nil {
 		return fmt.Errorf("failed to create download directory: %s: %v", downloadedFolder, err)
 	}
 	entry.SizeDownloaded = 0

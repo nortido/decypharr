@@ -24,16 +24,21 @@ type Service struct {
 	mu   sync.RWMutex
 	arrs map[string]Arr
 
-	client   *request.Client
-	mutation *request.Client
-	logger   zerolog.Logger
-	cleanups singleflight.Group
+	client               *request.Client
+	slowReads            *request.Client
+	mutation             *request.Client
+	manualImportMutation *request.Client
+	logger               zerolog.Logger
+	cleanups             singleflight.Group
 
 	// importBackoff holds, per Arr and downloadId, when queue cleanup may try
 	// a manual import again after one found nothing to submit.
-	importMu      sync.Mutex
-	importBackoff map[string]time.Time
+	importMu         sync.Mutex
+	importBackoff    map[string]time.Time
+	submittedImports map[string]map[string]struct{}
 }
+
+const slowReadTimeout = 10 * time.Minute
 
 func New() *Service {
 	service := &Service{
@@ -43,11 +48,22 @@ func New() *Service {
 			request.WithTimeout(0),
 			request.WithMaxRetries(5),
 		),
+		slowReads: request.New(
+			request.WithTimeout(0),
+			request.WithMaxRetries(1),
+			request.WithResponseHeaderTimeout(slowReadTimeout),
+		),
 		// Mutations are not retried: a repeated blocklist or search is a second
 		// user-visible action, not a second read.
 		mutation: request.New(
 			request.WithTimeout(0),
 			request.WithMaxRetries(0),
+		),
+		manualImportMutation: request.New(
+			request.WithTimeout(0),
+			request.WithMaxRetries(0),
+			// Keep HTTP refusals visible to queue cleanup after one POST.
+			request.WithRetryableStatus(),
 		),
 	}
 	for _, configured := range config.Get().Arrs {

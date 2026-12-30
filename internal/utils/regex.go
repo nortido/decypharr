@@ -3,6 +3,7 @@ package utils
 import (
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 // videoExtensions is a set of known video file extensions (lowercase, without dot)
@@ -64,6 +65,12 @@ func RemoveExtension(value string) string {
 		}
 	}
 	return value
+}
+
+func IsUsableName(name string) bool {
+	return strings.TrimFunc(name, func(r rune) bool {
+		return r == '.' || unicode.IsSpace(r)
+	}) != ""
 }
 
 func IsMediaFile(path string) bool {

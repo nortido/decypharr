@@ -102,15 +102,16 @@ func getGroupsList(groups map[string]struct{}) []string {
 }
 
 func determineNZBName(filename string, meta map[string]string) string {
-	// Prefer filename if it exists
-	if filename != "" {
-		filename = strings.TrimSuffix(filename, filepath.Ext(filename))
-	} else if name := meta["Name"]; name != "" {
-		filename = name
-	} else if title := meta["title"]; title != "" {
-		filename = title
+	for _, candidate := range []string{
+		strings.TrimSuffix(filename, filepath.Ext(filename)),
+		meta["Name"],
+		meta["title"],
+	} {
+		if cleaned := utils.RemoveInvalidChars(candidate); utils.IsUsableName(cleaned) {
+			return cleaned
+		}
 	}
-	return utils.RemoveInvalidChars(filename)
+	return ""
 }
 
 func determineExtension(group *FileGroup) string {

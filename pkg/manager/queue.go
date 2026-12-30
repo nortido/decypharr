@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -96,6 +97,7 @@ type Queue struct {
 }
 
 var errEntryDeleted = errors.New("queue entry deleted")
+var errUnsafeDownloadPath = errors.New("unsafe download path")
 
 func newQueue(storage *storage.Storage, removeStalledAfterStr string) *Queue {
 	q := &Queue{
@@ -129,13 +131,67 @@ func (q *Queue) deleteEntryFiles(entry *storage.Entry) error {
 		}
 	}
 	downloadedPath := entry.DownloadPath()
-	if downloadedPath == "" {
-		return nil
-	}
-	if err := os.RemoveAll(downloadedPath); err != nil {
+	if err := removeDownloadedFiles(entry.SavePath, downloadedPath, utils.RemoveExtension(entry.Name)); errors.Is(err, errUnsafeDownloadPath) {
+		q.logger.Error().Str("path", downloadedPath).Str("save_path", entry.SavePath).Str("infohash", entry.InfoHash).Msg("Refusing to delete unsafe download path")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove downloaded files %q: %w", downloadedPath, err)
 	}
 	return nil
+}
+
+func removeDownloadedFiles(savePath, downloadedPath, name string) error {
+	relative, err := filepath.Rel(savePath, downloadedPath)
+	if savePath == "" || err != nil || relative == "." || !filepath.IsLocal(relative) ||
+		!filepath.IsLocal(name) || name != filepath.Clean(name) || !utils.IsUsableName(name) {
+		return errUnsafeDownloadPath
+	}
+
+	root, err := os.OpenRoot(savePath)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return removeDownloadFromRoot(root, relative)
+}
+
+func removeDownloadFromRoot(root *os.Root, path string) error {
+	parent, rest, nested := strings.Cut(path, string(filepath.Separator))
+	if !nested {
+		return root.RemoveAll(path)
+	}
+
+	child, err := openDownloadSubdirectory(root, parent)
+	if err != nil {
+		return err
+	}
+	defer child.Close()
+	return removeDownloadFromRoot(child, rest)
+}
+
+func openDownloadSubdirectory(root *os.Root, name string) (*os.Root, error) {
+	before, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !before.IsDir() {
+		return nil, errUnsafeDownloadPath
+	}
+
+	child, err := root.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := child.Stat(".")
+	if err != nil {
+		child.Close()
+		return nil, err
+	}
+	// The parent may have been replaced by a symlink after Lstat.
+	if !os.SameFile(before, opened) {
+		child.Close()
+		return nil, errUnsafeDownloadPath
+	}
+	return child, nil
 }
 
 func (q *Queue) wrapCleanupWithFileDelete(cleanup func(t *storage.Entry) error) func(*storage.Entry) error {

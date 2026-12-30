@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"slices"
 	"time"
+
+	"github.com/sirrobot01/decypharr/internal/request"
 )
 
 type DownloadClientConfig struct {
@@ -205,8 +207,12 @@ func (s *Service) Commands(ctx context.Context, name string) ([]Command, error) 
 }
 
 func (s *Service) command(ctx context.Context, instance Arr, payload any) (Command, error) {
+	return s.submitCommand(ctx, s.mutation, instance, payload)
+}
+
+func (s *Service) submitCommand(ctx context.Context, client *request.Client, instance Arr, payload any) (Command, error) {
 	var command Command
-	resp, err := s.mutate(ctx, instance, http.MethodPost, "api/v3/command", payload, &command)
+	resp, err := s.do(ctx, client, instance, http.MethodPost, "api/v3/command", payload, decodeResponseInto(&command))
 	if err != nil {
 		if dispatched(resp, err) {
 			return Command{}, UnknownMutationOutcome(fmt.Errorf("submit arr command: %w", err), 0)

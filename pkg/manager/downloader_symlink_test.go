@@ -124,10 +124,55 @@ func TestNFSCatalogSymlinks(t *testing.T) {
 	if err := d.download(ctx, entry); err != nil {
 		t.Fatal(err)
 	}
-	checkLink("Show.S01", "Show.S01E01.mkv")
-	checkLink("Show.S02", "Show.S02E01.mkv")
+	checkLink(filepath.Join(entry.Name, "Show.S01"), "Show.S01E01.mkv")
+	checkLink(filepath.Join(entry.Name, "Show.S02"), "Show.S02E01.mkv")
 
 	mount := m.GetTorrentMountPath(entry)
+	_, seasons := d.detectMultiSeason(entry)
+	for _, candidate := range convertToMultiSeason(entry, seasons) {
+		if candidate.Name != "Show.S01" {
+			continue
+		}
+		legacy := filepath.Join(entry.SavePath, candidate.Name)
+		if err := os.Rename(candidate.DownloadPath(), legacy); err != nil {
+			t.Fatal(err)
+		}
+		old, err := m.queue.GetTorrent(candidate.InfoHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		old.MarkAsCompleted(legacy)
+		if err := m.queue.Update(old); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.download(ctx, entry); err != nil {
+			t.Fatal(err)
+		}
+		checkLink("Show.S01", "Show.S01E01.mkv")
+		if _, err := os.Stat(candidate.DownloadPath()); !os.IsNotExist(err) {
+			t.Fatalf("legacy season was recreated under the pack: %v", err)
+		}
+	}
+
+	t.Run("reject redirected pack directory", func(t *testing.T) {
+		pack := *entry
+		pack.SavePath = t.TempDir()
+		pack.ContentPath = ""
+		season := convertToMultiSeason(&pack, seasons)[0]
+		redirect := filepath.Join(pack.SavePath, "Other Pack")
+		if err := os.Mkdir(redirect, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Base(redirect), pack.DownloadPath()); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.createNFSSymlinks(ctx, season, season.GetActiveFiles(), mount); err == nil {
+			t.Error("created symlinks under a redirected pack directory")
+		}
+		if _, err := os.Stat(filepath.Join(redirect, season.Name)); !os.IsNotExist(err) {
+			t.Errorf("wrote to another pack: %v", err)
+		}
+	})
 	entry.SkipMultiSeason = true
 	stopped, stop := context.WithCancel(ctx)
 	stop()

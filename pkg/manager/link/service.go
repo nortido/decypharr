@@ -26,6 +26,7 @@ const (
 	// the memo map. Without it, one bad answer from the provider/CDN keeps a
 	// file unreadable until restart or the nightly reset.
 	failedValidationTTL = 5 * time.Minute
+	replaceInterval     = 10 * time.Minute
 )
 
 var (
@@ -46,6 +47,7 @@ type validation struct {
 // It uses the account-level cache for storing links and only tracks validation state.
 type Service struct {
 	validated      *xsync.Map[string, validation]
+	replaced       *xsync.Map[string, time.Time]
 	singleflight   singleflight.Group
 	clients        *xsync.Map[string, debrid.Client]
 	entryRefresher EntryRefresher
@@ -68,6 +70,7 @@ func New(
 ) *Service {
 	return &Service{
 		validated:      xsync.NewMap[string, validation](),
+		replaced:       xsync.NewMap[string, time.Time](),
 		clients:        clients,
 		entryRefresher: entryRefresher,
 		repairer:       entryReinsert,
@@ -133,8 +136,10 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 		return s.handleBadLink(ctx, err, entry, link, attempt)
 	}
 
-	// Is link already validated
-	// Check if we've already validated this link
+	return s.validateFetchedLink(ctx, entry, filename, link, attempt)
+}
+
+func (s *Service) validateFetchedLink(ctx context.Context, entry *storage.Entry, filename string, link types.DownloadLink, attempt int) (types.DownloadLink, error) {
 	if cached, exists := s.validated.Load(link.DownloadLink); exists && (cached.err == nil || time.Since(cached.at) < failedValidationTTL) {
 		validationErr := cached.err
 		if validationErr == nil {
@@ -172,6 +177,20 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 			} else if linkErr.ShouldRefetch() || linkErr.ShouldRetry() {
 				// Invalidate and refetch
 				return s.invalidateAndRefetch(ctx, entry, link, attempt)
+			} else if errors.Is(linkErr, ErrUnauthorized) || errors.Is(linkErr, Err404) {
+				if !s.mayReplace(entry.InfoHash + ":" + filename) {
+					return emptyDownloadLink, validationErr
+				}
+				s.logger.Warn().
+					Str("debrid", link.Debrid).
+					Str("file", filename).
+					Str("reason", linkErr.Code).
+					Msg("Download link refused, requesting a new one")
+				replacement, err := s.invalidateAndRefetch(ctx, entry, link, attempt)
+				if err != nil {
+					return emptyDownloadLink, err
+				}
+				return s.validateFetchedLink(ctx, entry, filename, replacement, attempt)
 			}
 		}
 	}
@@ -188,6 +207,14 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 		return link, nil
 	}
 	return emptyDownloadLink, validationErr
+}
+
+func (s *Service) mayReplace(key string) bool {
+	if at, ok := s.replaced.Load(key); ok && time.Since(at) < replaceInterval {
+		return false
+	}
+	s.replaced.Store(key, time.Now())
+	return true
 }
 
 func (s *Service) handleBadLink(ctx context.Context, err error, entry *storage.Entry, dl types.DownloadLink, attempt int) (types.DownloadLink, error) {
@@ -470,4 +497,15 @@ func (s *Service) invalidateAndRefetch(ctx context.Context, entry *storage.Entry
 // Clear removes all validation tracking entries
 func (s *Service) Clear() {
 	s.validated.Clear()
+	s.replaced.Range(func(key string, at time.Time) bool {
+		if time.Since(at) >= replaceInterval {
+			s.replaced.Compute(key, func(at time.Time, exists bool) (time.Time, xsync.ComputeOp) {
+				if exists && time.Since(at) >= replaceInterval {
+					return at, xsync.DeleteOp
+				}
+				return at, xsync.CancelOp
+			})
+		}
+		return true
+	})
 }
