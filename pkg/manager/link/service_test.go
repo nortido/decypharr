@@ -2,6 +2,7 @@ package link
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -163,5 +164,27 @@ func TestOtherPermanentValidationStillExpires(t *testing.T) {
 	}
 	if deleted := client.deleted.Load(); deleted != 0 {
 		t.Fatalf("replacements = %d, want 0", deleted)
+	}
+}
+
+func TestStalledHeadBoundedWithoutDeletingOnCancellation(t *testing.T) {
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer cdn.Close()
+	client := &mintingClient{url: cdn.URL}
+	clients := xsync.NewMap[string, debrid.Client]()
+	clients.Store("provider", client)
+	s := New(clients, nil, nil, nil, cdn.Client(), 0, zerolog.Nop())
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := s.GetLink(ctx, linkEntry(), "file.mkv"); !errors.Is(err, context.DeadlineExceeded) || client.deleted.Load() != 0 {
+		t.Errorf("canceled HEAD: err=%v deleted=%d", err, client.deleted.Load())
+	}
+	long, stop := context.WithTimeout(t.Context(), 8*time.Second)
+	defer stop()
+	_, err := s.GetLink(long, linkEntry(), "file.mkv")
+	if long.Err() != nil || !errors.Is(err, context.DeadlineExceeded) || client.deleted.Load() != 0 {
+		t.Errorf("HEAD timeout: err=%v deleted=%d caller=%v", err, client.deleted.Load(), long.Err())
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/sirrobot01/decypharr/pkg/manager"
 	"github.com/sirrobot01/facetfs"
@@ -14,6 +15,8 @@ import (
 // streamClient labels sessions in the active-streams view. One cache serves
 // both exports, so a session cannot be attributed to NFS or SMB.
 const streamClient = "Share"
+
+const shareReadBudget = 7 * time.Second
 
 // streamer opens read-only handles onto remote catalog entries. Each handle
 // owns exactly one manager session and nothing is pooled: the cache in front
@@ -46,6 +49,7 @@ type streamReader struct {
 
 	mu      sync.Mutex
 	session manager.StreamReader
+	cancel  context.CancelFunc
 	pos     int64
 	closed  bool
 }
@@ -67,12 +71,22 @@ func (r *streamReader) ReadAt(p []byte, off int64) (int, error) {
 	if r.closed {
 		return 0, os.ErrClosed
 	}
-	if err := r.positionLocked(off); err != nil {
+	ctx := r.ctx
+	if r.session == nil {
+		ctx, r.cancel = context.WithCancel(ctx)
+	}
+	watch := time.AfterFunc(shareReadBudget, r.cancel)
+	if err := r.positionLocked(ctx, off); err != nil {
+		watch.Stop()
+		r.dropLocked()
 		return 0, err
 	}
-
 	n, err := io.ReadFull(r.session, p[:want])
 	r.pos += int64(n)
+	if !watch.Stop() {
+		r.dropLocked()
+		return n, context.DeadlineExceeded
+	}
 	if err != nil {
 		// A spent session is never reused; the next read opens a fresh one.
 		r.dropLocked()
@@ -87,9 +101,9 @@ func (r *streamReader) ReadAt(p []byte, off int64) (int, error) {
 // positionLocked puts the session at off, opening it there on first use.
 // Opening at the offset costs one request; seeking an open session backward
 // makes it reconnect internally, which is why the cache reads forward.
-func (r *streamReader) positionLocked(off int64) error {
+func (r *streamReader) positionLocked(ctx context.Context, off int64) error {
 	if r.session == nil {
-		session, err := r.dial(r.ctx, off)
+		session, err := r.dial(ctx, off)
 		if err != nil {
 			return err
 		}
@@ -100,7 +114,6 @@ func (r *streamReader) positionLocked(off int64) error {
 		return nil
 	}
 	if _, err := r.session.Seek(off, io.SeekStart); err != nil {
-		r.dropLocked()
 		return err
 	}
 	r.pos = off
@@ -108,6 +121,10 @@ func (r *streamReader) positionLocked(off int64) error {
 }
 
 func (r *streamReader) dropLocked() {
+	if r.cancel != nil {
+		r.cancel()
+		r.cancel = nil
+	}
 	if r.session != nil {
 		_ = r.session.Close()
 		r.session = nil

@@ -2,15 +2,19 @@ package share
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/facetfs"
 )
 
 func TestHandleKeyPersists(t *testing.T) {
@@ -127,5 +131,76 @@ func TestNFSImportModeKeepsExportReadOnly(t *testing.T) {
 		if _, err := fsys.OpenFile(ctx, path, flag, 0); !errors.Is(err, fs.ErrPermission) {
 			t.Errorf("open flag %#x: %v, want permission denied", flag, err)
 		}
+	}
+}
+
+type testReadFS struct {
+	facetfs.FileSystem
+	handle facetfs.File
+}
+
+func (f testReadFS) OpenFile(context.Context, string, int, fs.FileMode) (facetfs.File, error) {
+	return f.handle, nil
+}
+
+type readAtFunc func([]byte, int64) (int, error)
+
+func (f readAtFunc) ReadAt(p []byte, off int64) (int, error) { return f(p, off) }
+
+func TestNFSReadDeadlineOwnsLateBuffer(t *testing.T) {
+	release := make(chan struct{})
+	closed := make(chan struct{})
+	file := newFile(nil, readAtFunc(func(p []byte, offset int64) (int, error) {
+		if offset == 1 {
+			return 0, context.DeadlineExceeded
+		}
+		if offset == 2 {
+			return copy(p, "ok"), nil
+		}
+		<-release
+		return copy(p, "late"), nil
+	}), func() error { close(closed); return nil })
+	server := nfsFilesystem{testReadFS{handle: file}}
+	handle, err := server.OpenFile(t.Context(), "file", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := handle.(io.ReaderAt)
+	p := []byte("safe")
+	if _, err := reader.ReadAt(p, 1); !errors.Is(err, syscall.EIO) || errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("retryable NFS status: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := reader.ReadAt(p, 0); done <- err }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, syscall.EIO) {
+			t.Errorf("stalled read: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		close(release)
+		<-done
+		handle.Close()
+		t.Fatal("NFS read blocked beyond RPC budget")
+	}
+	if n, err := reader.ReadAt(p, 2); n != 2 || err != nil {
+		t.Errorf("healthy read: %d %v", n, err)
+	}
+	if err := handle.Close(); err != nil {
+		t.Error(err)
+	}
+	select {
+	case <-closed:
+		t.Error("closed during background read")
+	default:
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("deferred close lost")
+	}
+	if string(p) != "okfe" {
+		t.Fatalf("late write to RPC buffer: %q", p)
 	}
 }

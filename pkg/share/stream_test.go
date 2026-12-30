@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sirrobot01/decypharr/pkg/manager"
 )
@@ -213,5 +214,36 @@ func TestStreamReaderShortReadDropsSession(t *testing.T) {
 	}
 	if opens.Load() != 2 {
 		t.Fatalf("session count = %d, want 2", opens.Load())
+	}
+}
+
+type stalledSession struct {
+	fakeSession
+	ctx context.Context
+}
+
+func (s *stalledSession) Read([]byte) (int, error) {
+	<-s.ctx.Done()
+	return 0, s.ctx.Err()
+}
+
+func TestShareCancelsStalledSessionAndReopens(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var first *stalledSession
+	r := &streamReader{ctx: ctx, size: 2, dial: func(ctx context.Context, off int64) (manager.StreamReader, error) {
+		if first == nil {
+			first = &stalledSession{ctx: ctx}
+			return first, nil
+		}
+		return &fakeSession{data: []byte("ok"), failAt: -1}, nil
+	}}
+	defer r.close()
+	p := make([]byte, 1)
+	if _, err := r.ReadAt(p, 0); err == nil || ctx.Err() != nil || !first.closed {
+		t.Fatalf("stalled read: %v parent=%v closed=%v", err, ctx.Err(), first.closed)
+	}
+	if _, err := r.ReadAt(p, 0); err != nil || p[0] != 'o' {
+		t.Fatalf("reopen: %q %v", p, err)
 	}
 }

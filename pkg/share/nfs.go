@@ -14,6 +14,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/logger"
@@ -216,10 +219,7 @@ func (f nfsFilesystem) OpenFile(ctx context.Context, name string, flag int, perm
 		return nil, err
 	}
 	if reader, ok := file.(io.ReaderAt); ok {
-		return struct {
-			nfsFile
-			io.ReaderAt
-		}{nfsFile{file}, reader}, nil
+		return &nfsReadHandle{nfsFile: nfsFile{file}, reader: reader}, nil
 	}
 	return nfsFile{file}, nil
 }
@@ -236,4 +236,92 @@ func (f nfsFile) Readdir(count int) ([]fs.FileInfo, error) {
 		entries[i] = nfsMetadata(info)
 	}
 	return entries, err
+}
+
+const nfsReadBudget = 8 * time.Second
+
+// Bound late reads independently of the cache's retry budget. The NFS server
+// reuses its reply buffer as soon as ReadAt returns.
+var nfsReadSlots = make(chan struct{}, 64)
+var nfsBuffers sync.Pool
+
+type nfsReadHandle struct {
+	nfsFile
+	reader io.ReaderAt
+	mu     sync.Mutex
+	active int
+	closed bool
+}
+
+func (h *nfsReadHandle) ReadAt(p []byte, off int64) (int, error) {
+	timer := time.NewTimer(nfsReadBudget)
+	defer timer.Stop()
+	select {
+	case nfsReadSlots <- struct{}{}:
+	case <-timer.C:
+		return 0, syscall.EIO
+	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		<-nfsReadSlots
+		return 0, os.ErrClosed
+	}
+	h.active++
+	h.mu.Unlock()
+	buf, _ := nfsBuffers.Get().(*[]byte)
+	if buf == nil || cap(*buf) < len(p) {
+		b := make([]byte, len(p))
+		buf = &b
+	}
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result)
+	abandoned := make(chan struct{})
+	go func() {
+		n, err := h.reader.ReadAt((*buf)[:len(p)], off)
+		select {
+		case done <- result{n, err}:
+		case <-abandoned:
+			nfsBuffers.Put(buf)
+		}
+		h.mu.Lock()
+		h.active--
+		closeFile := h.closed && h.active == 0
+		h.mu.Unlock()
+		if closeFile {
+			_ = h.nfsFile.Close()
+		}
+		<-nfsReadSlots
+	}()
+	select {
+	case res := <-done:
+		defer nfsBuffers.Put(buf)
+		// facetfs translates context errors to NFS4ERR_DELAY, making Linux retry.
+		if errors.Is(res.err, context.Canceled) || errors.Is(res.err, context.DeadlineExceeded) {
+			return 0, syscall.EIO
+		}
+		copy(p, (*buf)[:res.n])
+		return res.n, res.err
+	case <-timer.C:
+		close(abandoned)
+		return 0, syscall.EIO
+	}
+}
+
+func (h *nfsReadHandle) Close() error {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return os.ErrClosed
+	}
+	h.closed = true
+	active := h.active
+	h.mu.Unlock()
+	if active == 0 {
+		return h.nfsFile.Close()
+	}
+	return nil
 }

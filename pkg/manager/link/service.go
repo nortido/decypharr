@@ -157,6 +157,12 @@ func (s *Service) validateFetchedLink(ctx context.Context, entry *storage.Entry,
 
 	// Validate the link
 	validationErr := s.validateLink(ctx, &link)
+	if err := ctx.Err(); err != nil {
+		return emptyDownloadLink, err
+	}
+	if errors.Is(validationErr, context.DeadlineExceeded) {
+		return emptyDownloadLink, validationErr
+	}
 
 	if validationErr != nil {
 		// Handle link error categories
@@ -415,6 +421,8 @@ func (s *Service) validateLink(ctx context.Context, link *types.DownloadLink) er
 		return NewPermanentError(fmt.Errorf("download url is empty for %s||%s", link.Filename, link.Link), "empty_link")
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "HEAD", link.DownloadLink, nil)
 	if err != nil {
 		return NewPermanentError(
